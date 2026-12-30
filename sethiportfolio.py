@@ -261,6 +261,14 @@ def _latest_market_data(symbols: List[str]) -> Dict[str, float]:
         closes = data["Close"] if "Close" in data else data
         if isinstance(closes, pd.Series):
             closes = closes.to_frame(name=symbols[0])
+        # FX trades on days when every holding can be closed. End the book
+        # at the last completed security session, as in performance history.
+        closes = closes.loc[closes.index.date < datetime.utcnow().date()].sort_index()
+        securities = [t for t in symbols if not t.endswith("=X") and t in closes.columns]
+        sessions = closes[securities].dropna(how="all").index
+        if sessions.empty:
+            return {}
+        closes = closes.loc[:sessions[-1]]
         return {
             symbol: float(closes[symbol].dropna().iloc[-1])
             for symbol in symbols
@@ -362,12 +370,11 @@ def _holdings_snapshot(portfolio: Dict[str, Any], transactions: List[Dict[str, A
     invested_value = 0.0
     for item in open_items:
         local_price = latest.get(item["symbol"])
-        if local_price is None:
-            continue
         fx_symbol = _fx_symbol(item["currency"], base_currency)
         current_fx = 1.0 if fx_symbol is None else latest.get(fx_symbol)
-        if current_fx is None:
-            continue
+        if any(v is None or not np.isfinite(v) or v <= 0 for v in (local_price, current_fx)):
+            # A partially priced book can look fully invested after normalisation.
+            raise HTTPException(status_code=502, detail=f"Incomplete price or FX for {item['symbol']}.")
 
         market_value_base = item["quantity"] * local_price * current_fx
         avg_cost_local = item["local_cost_basis"] / item["quantity"] if item["quantity"] else 0.0
@@ -913,7 +920,7 @@ def _download_adjusted_close(symbols: List[str], start: str) -> pd.DataFrame:
         closes = closes.to_frame(name=symbols[0])
     # Keep the raw market calendar here. Individual valuation series are
     # forward-filled only after the portfolio valuation calendar is chosen.
-    return closes.sort_index()
+    return closes.loc[closes.index.date < datetime.utcnow().date()].sort_index()
 
 
 def _series_fx(closes: pd.DataFrame, currency: str, base_currency: str, index: pd.Index) -> pd.Series:
@@ -922,7 +929,7 @@ def _series_fx(closes: pd.DataFrame, currency: str, base_currency: str, index: p
         return pd.Series(1.0, index=index)
     if fx_symbol not in closes.columns:
         raise HTTPException(status_code=502, detail=f"Historical FX series {fx_symbol} is unavailable.")
-    return closes[fx_symbol].reindex(index).ffill().bfill()
+    return closes[fx_symbol].reindex(index, method="ffill").ffill()
 
 
 def _performance_history(
@@ -953,16 +960,24 @@ def _performance_history(
     # Drive NAV dates from actual portfolio-security sessions rather than the
     # union of US benchmarks, London securities and FX calendars. This avoids
     # synthetic flat points caused solely by another market being open.
-    available_portfolio_symbols = [symbol for symbol in portfolio_symbols if symbol in closes.columns]
-    if available_portfolio_symbols:
-        trading_dates = closes[available_portfolio_symbols].dropna(how="all").index
-    else:
-        trading_dates = closes.dropna(how="all").index
-
-    txns_by_date: Dict[date, List[Dict[str, Any]]] = defaultdict(list)
-    for txn in transactions:
-        txns_by_date[pd.Timestamp(txn["trade_date"]).date()].append(txn)
-
+    missing = [symbol for symbol in portfolio_symbols if symbol not in closes.columns]
+    if missing:
+        raise HTTPException(status_code=502, detail=f"Missing history for {', '.join(missing)}.")
+    calendar = closes[portfolio_symbols] if portfolio_symbols else closes
+    trading_dates = calendar.dropna(how="all").index
+    if trading_dates.empty:
+        raise HTTPException(status_code=502, detail="No portfolio trading dates are available.")
+    # Compute each GBP series once. Carry the last observed quote across holidays,
+    # but never fill a missing initial price from a future observation.
+    marks = {
+        symbol: closes[symbol].reindex(trading_dates).ffill()
+        * _series_fx(closes, currency, base_currency, trading_dates)
+        for symbol, currency in symbol_currency.items()
+    }
+    # Use the same first session on or after the recorded date as attribution.
+    pending = sorted(transactions, key=lambda txn: str(txn["trade_date"]))
+    trade_days = [pd.Timestamp(txn["trade_date"]).date() for txn in pending]
+    cursor = 0
     quantities = defaultdict(float)
     cash = float(portfolio.get("initial_capital") or 0.0)
     nav_values: List[float] = []
@@ -970,7 +985,9 @@ def _performance_history(
 
     for ts in trading_dates:
         day = ts.date()
-        for txn in txns_by_date.get(day, []):
+        while cursor < len(pending) and trade_days[cursor] <= day:
+            txn = pending[cursor]
+            cursor += 1
             symbol = (txn.get("instruments") or {}).get("symbol")
             if not symbol:
                 continue
@@ -987,13 +1004,12 @@ def _performance_history(
 
         nav = cash
         for symbol, qty in quantities.items():
-            if not qty or symbol not in closes.columns:
+            if abs(qty) < 1e-12:
                 continue
-            price_series = closes[symbol].reindex(trading_dates).ffill()
-            if pd.isna(price_series.loc[ts]):
-                continue
-            fx_series = _series_fx(closes, symbol_currency.get(symbol, base_currency), base_currency, trading_dates)
-            nav += qty * float(price_series.loc[ts]) * float(fx_series.loc[ts])
+            mark = marks[symbol].at[ts]
+            if not np.isfinite(mark) or mark <= 0:
+                raise HTTPException(status_code=502, detail=f"Missing valuation for {symbol} on {day}.")
+            nav += qty * float(mark)
 
         out_dates.append(ts.strftime("%Y-%m-%d"))
         nav_values.append(float(nav))
@@ -1028,6 +1044,7 @@ def _performance_history(
         "benchmarks": benchmark_data,
         "base_currency": base_currency,
         "method": "transaction_reconstructed_nav_with_fx_initial_capital_base",
+        "valuation_version": 2,
         "inception_date": inception,
     }
 
@@ -1129,8 +1146,8 @@ def _attribution_history(
             if abs(qty) < 1e-12:
                 continue
             marked = base_prices.get(symbol)
-            if marked is None or pd.isna(marked.loc[ts]):
-                continue
+            if marked is None or not np.isfinite(marked.at[ts]) or marked.at[ts] <= 0:
+                raise HTTPException(status_code=502, detail=f"Missing valuation for {symbol} on {day}.")
             value = qty * float(marked.loc[ts])
             values[symbol] = value
             nav += value
@@ -1670,6 +1687,10 @@ def _slugify(value: str) -> str:
 
 def _find_instrument(symbol: str) -> Optional[Dict[str, Any]]:
     rows = _supabase_get("instruments", {"select": "id,symbol,name,asset_type,currency", "symbol": f"eq.{symbol}", "limit": "1"})
+    if rows and symbol == "META" and rows[0].get("currency") == "GBP":
+        # This legacy instrument predates the confirmed USD quote correction.
+        # Keep subsequent lookups consistent without editing the stored record.
+        return {**rows[0], "currency": "USD", "name": "Meta Platforms"}
     return rows[0] if rows else None
 
 
@@ -1732,6 +1753,22 @@ def _effective_transactions(transactions: List[Dict[str, Any]]) -> List[Dict[str
         if allocation and allocation["decision_id"] in superseded:
             continue
         row = dict(txn)
+        instrument = txn.get("instruments") or {}
+        # SW-85. This one legacy trade recorded the Nasdaq close in pounds.
+        # Preserve the owner's £15,000 allocation and the immutable ledger.
+        # 2026-08-18 USD/GBP: Bank of England via Frankfurter, using the same
+        # reference as _historical_fx_reference. Do not re-fetch on each read.
+        if (allocation and allocation["decision_id"] == "33175b42bc85"
+                and allocation["leg"] == "TARGET" and txn.get("side") == "BUY"
+                and txn.get("trade_date") == "2026-08-18" and instrument.get("symbol") == "META"
+                and txn.get("currency") == "GBP" and txn.get("quantity") == 27.591
+                and txn.get("price") == 543.67 and not txn.get("fees")):
+            rate = 0.73839
+            row.update(currency="USD", fx_rate_to_base=rate,
+                       quantity=round(15000 / (txn["price"] * rate), 6),
+                       fx_source="BoE via Frankfurter, 2026-08-18")
+        if instrument.get("symbol") == "META" and row.get("currency") == "USD":
+            row["instruments"] = {**instrument, "currency": "USD", "name": "Meta Platforms"}
         if allocation:
             reason = allocation["reason"]
             corrected = _ALLOCATION_CORRECTS_RE.match(reason)
