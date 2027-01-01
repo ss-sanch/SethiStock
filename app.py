@@ -21,6 +21,7 @@ from scipy.optimize import minimize
 import market_risk_lab
 import stock_research
 import sec_fundamentals
+import stock_details
 import company_drivers
 import sethiportfolio
 
@@ -393,6 +394,7 @@ app.add_middleware(
 
 app.include_router(market_risk_lab.router)
 app.include_router(stock_research.router)
+app.include_router(stock_details.router)
 app.include_router(sec_fundamentals.router)
 app.include_router(company_drivers.router)
 sethiportfolio.configure_supabase(SUPABASE_URL, SUPABASE_KEY, SUPABASE_SERVICE_KEY, ADMIN_SECRET)
@@ -651,6 +653,10 @@ def _analysis_cache_payload_valid(payload):
         for value in stats.values():
             if isinstance(value, str) and ("nan" in value.lower() or "inf" in value.lower()):
                 return False
+
+    # Refresh only pre-2.1 analyses. Missing source currencies may legitimately be null.
+    if not isinstance(payload.get("annual_rows"), list) or not {"quote_currency", "reporting_currency"}.issubset(payload):
+        return False
 
     # Phase 4A initial-dashboard payload contract. Old six-hour analysis cache rows
     # predate these fields; treating them as invalid refreshes only stock_analysis
@@ -1202,6 +1208,9 @@ def get_stock_data(raw_ticker: str, background_tasks: BackgroundTasks = None, is
         result = {
             "ticker": ticker.upper(), "current_price": round(current_price, 2),
             "change": round(change, 2), "pct_change": round(pct_change, 2),
+            "annual_rows": stock_details.statements(fin, bs, cf),
+            "quote_currency": (info or {}).get("currency"),
+            "reporting_currency": (info or {}).get("financialCurrency"),
             "shares": shares, "fcf": latest_fcf, "financials": fin_data, "stats": stats,
             "insiders": insider_list, "peers": peers,
             "summary": short_summary,
@@ -1421,6 +1430,7 @@ def get_peer_snapshots(tickers: str, background_tasks: BackgroundTasks = None):
 
             results.append({
                 "ticker": symbol,
+                "currency": info.get("currency"),
                 "current_price": round(current_price, 2) if current_price is not None else 0.0,
                 "stats": {
                     "mkt_cap": _peer_format_market_cap(market_cap),
